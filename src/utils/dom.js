@@ -67,22 +67,32 @@ export function getRelativeCoordsOfTwoElems(firstElem, secondElem) {
 }
 
 /**
- * Get the width and height of an element and the position of the cursor relative to it
+ * Finds a child's one-based index in DOM order without reading layout.
  *
- * @param {HTMLElement} elem - element relative to which the coordinates will be calculated
- * @param {Event} event - mouse event
+ * @param {Element} child - child to locate among its siblings
+ * @returns {number}
  */
-export function getCursorPositionRelativeToElement(elem, event) {
-  const rect = elem.getBoundingClientRect();
-  const { width, height, x, y } = rect;
-  const { clientX, clientY } = event;
+export function getChildIndex(child) {
+  const siblings = child.parentElement.children;
+  let first = 0;
+  let last = siblings.length - 1;
 
-  return {
-    width,
-    height,
-    x: clientX - x,
-    y: clientY - y
-  };
+  while (first <= last) {
+    const middle = Math.floor((first + last) / 2);
+    const candidate = siblings[middle];
+
+    if (candidate === child) {
+      return middle + 1;
+    }
+
+    if (candidate.compareDocumentPosition(child) & Node.DOCUMENT_POSITION_FOLLOWING) {
+      first = middle + 1;
+    } else {
+      last = middle - 1;
+    }
+  }
+
+  return 0;
 }
 
 /**
