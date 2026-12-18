@@ -64,6 +64,8 @@ export default class Table {
      */
     this.wrapper = null;
     this.table = null;
+    this.columnToolboxCell = null;
+    this.columnToolboxResizeObserver = null;
 
     /**
      * Toolbox for managing of columns
@@ -85,8 +87,9 @@ export default class Table {
     // Index of last selected row via toolbox
     this.selectedRow = 0;
 
-    // Index of last selected column via toolbox
+    // Index and anchor row of last selected column via toolbox
     this.selectedColumn = 0;
+    this.selectedColumnRow = 0;
 
     // Additional settings for the table
     this.tunes = {
@@ -189,10 +192,7 @@ export default class Table {
           hideIf: () => {
             return this.numberOfColumns === this.config.maxcols
           },
-          onClick: () => {
-            this.addColumn(this.selectedColumn, true);
-            this.hideToolboxes();
-          }
+          onClick: () => this.addColumnAtSide('left')
         },
         {
           label: this.api.i18n.t('Add column to right'),
@@ -200,10 +200,7 @@ export default class Table {
           hideIf: () => {
             return this.numberOfColumns === this.config.maxcols
           },
-          onClick: () => {
-            this.addColumn(this.selectedColumn + 1, true);
-            this.hideToolboxes();
-          }
+          onClick: () => this.addColumnAtSide('right')
         },
         {
           label: this.api.i18n.t('Delete column'),
@@ -226,6 +223,21 @@ export default class Table {
         this.unselectColumn();
       }
     });
+  }
+
+  /**
+   * Inserts a column on a physical side of the selected column.
+   * Rows keep their logical column order even when their grid is RTL.
+   *
+   * @param {'left' | 'right'} side - physical side to insert on
+   */
+  addColumnAtSide(side) {
+    const row = this.getRow(this.selectedColumnRow || 1);
+    const isRtl = getComputedStyle(row).direction === 'rtl';
+    const insertAfter = side === (isRtl ? 'left' : 'right');
+
+    this.addColumn(this.selectedColumn + (insertAfter ? 1 : 0), true);
+    this.hideToolboxes();
   }
 
   /**
@@ -740,6 +752,7 @@ export default class Table {
    */
   hideColumnToolbox() {
     this.unselectColumn();
+    this.columnToolboxCell = null;
 
     this.toolboxColumn.hide();
   }
@@ -771,13 +784,20 @@ export default class Table {
    * @param {number} column - hovered column
    */
   updateToolboxesPosition(row = this.hoveredRow, column = this.hoveredColumn) {
-    if (!this.isColumnMenuShowing) {
-      if (column > 0 && column <= this.numberOfColumns) { // not sure this statement is needed. Maybe it should be fixed in getHoveredCell()
-        this.toolboxColumn.show(() => {
-          return {
-            left: `calc((100% - var(--cell-size)) / (${this.numberOfColumns} * 2) * (1 + (${column} - 1) * 2))`
-          };
-        });
+    const columnIndex = this.selectedColumn || column;
+    const rowIndex = (this.isColumnMenuShowing ? this.selectedColumnRow : row) || 1;
+    const cell = this.table.children[rowIndex - 1]?.children[columnIndex - 1];
+
+    if (cell) {
+      this.columnToolboxCell = cell;
+      this.positionColumnToolbox();
+
+      // A shown handle must follow reflow even without another pointer event.
+      if (!this.columnToolboxResizeObserver && typeof ResizeObserver === 'function') {
+        this.columnToolboxResizeObserver = new ResizeObserver(() => this.positionColumnToolbox());
+        this.columnToolboxResizeObserver.observe(this.wrapper);
+        // The toolbar track can resize the grid without resizing the wrapper.
+        this.columnToolboxResizeObserver.observe(this.table);
       }
     }
 
@@ -794,6 +814,32 @@ export default class Table {
         });
       }
     }
+  }
+
+  /**
+   * Centers the column handle over its active cell in wrapper layout pixels.
+   */
+  positionColumnToolbox() {
+    const cell = this.columnToolboxCell;
+
+    if (!cell || !this.table.contains(cell)) {
+      return;
+    }
+
+    const wrapper = this.wrapper.getBoundingClientRect();
+
+    if (!wrapper.width) {
+      return;
+    }
+
+    const { left, width } = cell.getBoundingClientRect();
+    // Client rects include host zoom/transforms; absolute offsets do not.
+    const viewportToLayout = this.wrapper.offsetWidth / wrapper.width;
+    const center = (left + width / 2 - wrapper.left) * viewportToLayout;
+
+    this.toolboxColumn.show(() => ({
+      left: `${center - this.wrapper.clientLeft + this.wrapper.scrollLeft}px`
+    }));
   }
 
   /**
@@ -885,6 +931,7 @@ export default class Table {
     }
 
     this.selectedColumn = index;
+    this.selectedColumnRow = this.hoveredRow;
   }
 
   /**
@@ -902,81 +949,45 @@ export default class Table {
     });
 
     this.selectedColumn = 0;
+    this.selectedColumnRow = 0;
   }
 
   /**
-   * Calculates the row and column that the cursor is currently hovering over
-   * The search was optimized from O(n) to O (log n) via bin search to reduce the number of calculations
+   * Uses the browser's hit result rather than assuming columns are sorted by x.
    *
-   * @param {Event} event - mousemove event
-   * @returns hovered cell coordinates as an integer row and column
+   * @param {MouseEvent} event - pointer movement within the table
+   * @returns {{row: number, column: number}}
    */
   getHoveredCell(event) {
-    let hoveredRow = this.hoveredRow;
-    let hoveredColumn = this.hoveredColumn;
-    const { width, height, x, y } = $.getCursorPositionRelativeToElement(this.table, event);
+    const row = event.target.closest(`.${CSS.row}`);
+    const cell = event.target.closest(`.${CSS.cell}`);
 
-    // Looking for hovered column
-    if (x >= 0) {
-      hoveredColumn = this.binSearch(
-        this.numberOfColumns,
-        (mid) => this.getCell(1, mid),
-        ({ fromLeftBorder }) => x < fromLeftBorder,
-        ({ fromRightBorder }) => x > (width - fromRightBorder)
-      );
+    if (row?.parentElement === this.table) {
+      return {
+        row: $.getChildIndex(row),
+        column: cell?.parentElement === row ? $.getChildIndex(cell) : this.hoveredColumn
+      };
     }
 
-    // Looking for hovered row
-    if (y >= 0) {
-      hoveredRow = this.binSearch(
-        this.numberOfRows,
-        (mid) => this.getCell(mid, 1),
-        ({ fromTopBorder }) => y < fromTopBorder,
-        ({ fromBottomBorder }) => y > (height - fromBottomBorder)
-      );
-    }
+    // In the aiming area above the table, keep the same cell when approaching
+    // its handle, including a cell on a wrapped grid line.
+    const top = this.table.getBoundingClientRect().top;
+    const previousCell = this.table.children[this.hoveredRow - 1]?.children[this.hoveredColumn - 1];
+    const previousBounds = previousCell?.getBoundingClientRect();
 
-    return {
-      row: hoveredRow || this.hoveredRow,
-      column: hoveredColumn || this.hoveredColumn
-    };
-  }
+    if (event.clientY < top && !(previousBounds && event.clientX >= previousBounds.left && event.clientX < previousBounds.right)) {
+      const root = this.table.getRootNode();
+      const hitScope = typeof root.elementFromPoint === 'function' ? root : this.table.ownerDocument;
+      const target = hitScope.elementFromPoint(event.clientX, top + this.table.clientTop + 1);
+      const topCell = target?.closest(`.${CSS.cell}`);
+      const topRow = topCell?.parentElement;
 
-  /**
-   * Looks for the index of the cell the mouse is hovering over.
-   * Cells can be represented as ordered intervals with left and
-   * right (upper and lower for rows) borders inside the table, if the mouse enters it, then this is our index
-   *
-   * @param {number} numberOfCells - upper bound of binary search
-   * @param {function} getCell - function to take the currently viewed cell
-   * @param {function} beforeTheLeftBorder - determines the cursor position, to the left of the cell or not
-   * @param {function} afterTheRightBorder - determines the cursor position, to the right of the cell or not
-   * @returns {number}
-   */
-  binSearch(numberOfCells, getCell, beforeTheLeftBorder, afterTheRightBorder) {
-    let leftBorder = 0;
-    let rightBorder = numberOfCells + 1;
-    let totalIterations = 0;
-    let mid;
-
-    while (leftBorder < rightBorder - 1 && totalIterations < 10) {
-      mid = Math.ceil((leftBorder + rightBorder) / 2);
-
-      const cell = getCell(mid);
-      const relativeCoords = $.getRelativeCoordsOfTwoElems(this.table, cell);
-
-      if (beforeTheLeftBorder(relativeCoords)) {
-        rightBorder = mid;
-      } else if (afterTheRightBorder(relativeCoords)) {
-        leftBorder = mid;
-      } else {
-        break;
+      if (topRow?.parentElement === this.table) {
+        return { row: $.getChildIndex(topRow), column: $.getChildIndex(topCell) };
       }
-
-      totalIterations++;
     }
 
-    return mid;
+    return { row: this.hoveredRow, column: this.hoveredColumn };
   }
 
   /**
@@ -1006,6 +1017,8 @@ export default class Table {
    * Remove listeners on the document
    */
   destroy() {
+    this.columnToolboxCell = null;
+    this.columnToolboxResizeObserver?.disconnect();
     document.removeEventListener('click', this.documentClicked);
   }
 }
